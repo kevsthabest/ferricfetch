@@ -7,8 +7,8 @@ here from the container's FreeDOS staging (kernel.sys, command.com
 and the fat12com.bin boot sector in /opt/freedos, overridable with
 FFETCH_FREEDOS_DIR - see the Dockerfile for how they are pinned).
 CONFIG.SYS is a bare shell line, so no memory manager and no Ferric
-component ever load. FFETCH must print its generic lines, print no
-Ferric line, emit JSON that parses, and exit cleanly.
+component ever load. FFETCH must print its generic lines, omit
+unavailable optional probes from text and JSON, and finish the run.
 
 Smoke B boots a Ferric DOS boot image (the Gate 1 resident profile,
 menu 1), so FERRIC.JLM is resident when FFETCH runs. This repo does
@@ -171,6 +171,32 @@ def boot_and_wait(img: Path, log: Path, end_marker: str, timeout_s: float,
     return log.read_text(errors="replace") if log.exists() else ""
 
 
+# A bare shell installs neither memory managers nor a packet driver or
+# Ferric core. Only assert probes controlled by that fixture: SeaBIOS may
+# still legitimately answer PCI, VBE, SMBIOS and APM probes.
+STOCK_ABSENT = {
+    "XMS": "xms",
+    "EMS": "ems",
+    "Network": "network",
+    "Local IP": "local_ip",
+    "Ferric": "ferric",
+    "Wi-Fi": "wi-fi",
+    "Modules": "modules",
+    "Stack IP": "stack_ip",
+}
+
+
+def stock_absence_errors(text: str, data: dict) -> list[str]:
+    # Check labels, not substrings of emitted values (e.g. "FreeCOM XMS").
+    labels = {line.partition(":")[0].strip() for line in text.splitlines()
+              if ":" in line}
+    problems = [f"unexpected text label {label!r}" for label in STOCK_ABSENT
+                if label in labels]
+    problems.extend(f"unexpected JSON key {key!r}" for key in STOCK_ABSENT.values()
+                    if key in data)
+    return problems
+
+
 def smoke_a(root: Path, td: Path) -> bool:
     print("=== FFETCH SMOKE A: stock FreeDOS, no Ferric ===")
     freedos = Path(os.environ.get("FFETCH_FREEDOS_DIR", "/opt/freedos"))
@@ -186,11 +212,11 @@ def smoke_a(root: Path, td: Path) -> bool:
     autoexec = write_dos_file(td, "AUTOEXEC.BAT",
                               "@ECHO OFF\n"
                               "ECHO === FFETCH A BEGIN === > COM1\n"
-                              "FFETCH.EXE /NOCLS > COM1\n"
+                              "FFETCH.EXE /NOCLS /NOLOGO > COM1\n"
                               "ECHO === FFETCH A JSON BEGIN === > COM1\n"
                               "FFETCH.EXE /JSON > COM1\n"
                               "ECHO === FFETCH A JSON END === > COM1\n"
-                              "FFETCH.EXE /SAVE=FFSAVE.TXT /NOCLS\n"
+                              "FFETCH.EXE /SAVE=FFSAVE.TXT /NOCLS /NOLOGO\n"
                               "ECHO === FFETCH A END === > COM1\n")
     mcopy_in(img, config, "CONFIG.SYS")
     mcopy_in(img, autoexec, "AUTOEXEC.BAT")
@@ -208,13 +234,21 @@ def smoke_a(root: Path, td: Path) -> bool:
                          ["-cpu", "pentium3", "-nic", "none",
                           "-drive", f"file={hdd},format=raw,if=ide"])
     ok = True
-    for marker in ("OS:", "CPU:", "Memory:", "Disk: C:", "Uptime:"):
-        if marker not in text:
-            print(f"FAIL A: expected marker {marker!r} in serial output")
-            ok = False
-    if "Ferric:" in text:
-        print("FAIL A: Ferric line printed on a machine with no core")
+    if "=== FFETCH A END ===" not in text:
+        print("FAIL A: stock run did not reach its completion marker")
         ok = False
+    pretty = re.search(r"=== FFETCH A BEGIN ===\s*(.*?)\s*=== FFETCH A JSON BEGIN ===",
+                       text, re.DOTALL)
+    body = pretty.group(1) if pretty else ""
+    if not pretty:
+        print("FAIL A: text report not found in serial output")
+        ok = False
+    for marker in ("OS:", "CPU:", "Memory:", "Disk: C:", "Uptime:"):
+        if marker not in body:
+            print(f"FAIL A: expected marker {marker!r} in text report")
+            ok = False
+
+    data = {}
     m = re.search(r"=== FFETCH A JSON BEGIN ===\s*(.*?)\s*=== FFETCH A JSON END ===",
                   text, re.DOTALL)
     if not m:
@@ -222,33 +256,40 @@ def smoke_a(root: Path, td: Path) -> bool:
         ok = False
     else:
         try:
-            data = json.loads(m.group(1))
-            print(f"JSON OK: parsed {len(data)} keys: {sorted(data.keys())}")
-            if "os" not in data:
-                print("FAIL A: JSON has no 'os' key")
+            parsed = json.loads(m.group(1))
+            if not isinstance(parsed, dict):
+                print("FAIL A: JSON report is not an object")
                 ok = False
-            if "disk" not in data:
-                print("FAIL A: JSON has no 'disk' key")
-                ok = False
+            else:
+                data = parsed
+                print(f"JSON OK: parsed {len(data)} keys: {sorted(data.keys())}")
+                for key in ("os", "disk"):
+                    if key not in data:
+                        print(f"FAIL A: JSON has no {key!r} key")
+                        ok = False
         except json.JSONDecodeError as e:
             print(f"FAIL A: JSON did not parse: {e}")
             print("---- raw JSON block ----")
             print(m.group(1))
             ok = False
+    for error in stock_absence_errors(body, data):
+        print(f"FAIL A: {error} on the bare FreeDOS fixture")
+        ok = False
     saved = td / "FFSAVE.TXT"
     if mcopy_out(img, "FFSAVE.TXT", saved):
-        body = saved.read_text(errors="replace")
-        print(f"SAVE OK: FFSAVE.TXT {len(body)} bytes, has OS line: {'OS:' in body}")
-        if "OS:" not in body:
+        saved_body = saved.read_text(errors="replace")
+        print(f"SAVE OK: FFSAVE.TXT {len(saved_body)} bytes, has OS line: {'OS:' in saved_body}")
+        if "OS:" not in saved_body:
+            ok = False
+        for error in stock_absence_errors(saved_body, {}):
+            print(f"FAIL A: /SAVE: {error} on the bare FreeDOS fixture")
             ok = False
     else:
         print("FAIL A: /SAVE did not produce FFSAVE.TXT")
         ok = False
-    pretty = re.search(r"=== FFETCH A BEGIN ===\s*(.*?)\s*=== FFETCH A JSON BEGIN ===",
-                       text, re.DOTALL)
     if pretty:
         print("---- FFETCH output (smoke A) ----")
-        print(pretty.group(1))
+        print(body)
     print("SMOKE A:", "PASS" if ok else "FAIL")
     return ok
 
