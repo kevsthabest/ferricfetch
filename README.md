@@ -178,8 +178,12 @@ self-contained in this repo: it builds a stock FreeDOS boot floppy
 and hard-disk image from the container's pinned staging
 (`/opt/freedos`: `kernel.sys`, `command.com`, `fat12com.bin`; the
 directory can be overridden with `FFETCH_FREEDOS_DIR`), boots them,
-and checks the generic lines, the absence of the Ferric line,
-parseable JSON, and the `/SAVE` file. Smoke B needs a Ferric DOS
+and checks the generic lines, parseable JSON, and the `/SAVE` file.
+With no memory manager, packet driver, or resident Ferric core loaded,
+it requires XMS, EMS, networking/IP, and Ferric-only entries to be absent
+from the text report, JSON keys, and saved text. The assertion logic can
+also be exercised without QEMU using `python3 -m unittest test_qemu_ffetch_smoke`.
+Smoke B needs a Ferric DOS
 boot image, which this repo does not build — supply one with
 `--image` (or `FFETCH_FERRIC_IMG`) and it checks the Ferric line
 and, with `--phase2`, the Modules line; without an image it prints
